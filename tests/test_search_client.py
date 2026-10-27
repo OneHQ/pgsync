@@ -522,6 +522,60 @@ class TestSearchClient(object):
 class TestSearchClientBulkOperations:
     """Extended tests for bulk operations."""
 
+    @mock.patch("pgsync.search_client.logger")
+    def test_streaming_bulk_partial_failure_has_no_caller_result(
+        self, mock_logger, monkeypatch
+    ):
+        """Characterize the current partial-item failure contract."""
+        client = object.__new__(SearchClient)
+        client.doc_count = 0
+        client._SearchClient__client = MagicMock()
+        client.streaming_bulk = MagicMock(
+            return_value=[
+                (True, {"index": {"_id": "1", "status": 201}}),
+                (False, {"index": {"_id": "2", "status": 400}}),
+            ]
+        )
+        monkeypatch.setattr(settings, "ELASTICSEARCH_STREAMING_BULK", True)
+        monkeypatch.setattr(settings, "ELASTICSEARCH_RAISE_ON_ERROR", False)
+        monkeypatch.setattr(
+            settings, "ELASTICSEARCH_RAISE_ON_EXCEPTION", False
+        )
+
+        result = client.bulk(
+            "test",
+            [{"_id": "1"}, {"_id": "2"}],
+            raise_on_error=False,
+            raise_on_exception=False,
+        )
+
+        assert result is None
+        assert client.doc_count == 1
+        mock_logger.error.assert_called_once()
+
+    def test_streaming_bulk_delegates_429_retries(self, monkeypatch):
+        """The helper, not PGSync, owns configured 429 retry behavior."""
+        client = object.__new__(SearchClient)
+        client.doc_count = 0
+        client._SearchClient__client = MagicMock()
+        client.streaming_bulk = MagicMock(
+            return_value=[(True, {"index": {"_id": "1", "status": 201}})]
+        )
+        monkeypatch.setattr(settings, "ELASTICSEARCH_STREAMING_BULK", True)
+
+        client.bulk(
+            "test",
+            [{"_id": "1"}],
+            max_retries=3,
+            initial_backoff=0.25,
+            max_backoff=2.0,
+        )
+
+        call_kwargs = client.streaming_bulk.call_args.kwargs
+        assert call_kwargs["max_retries"] == 3
+        assert call_kwargs["initial_backoff"] == 0.25
+        assert call_kwargs["max_backoff"] == 2.0
+
     def test_bulk_with_custom_chunk_size(self):
         """Test bulk operations with custom chunk size."""
         with override_env_var(ELASTICSEARCH="True", OPENSEARCH="False"):

@@ -8,7 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT = ROOT / "entrypoint.sh"
-REAL_SCHEMA = ROOT / "schemas" / "readygop" / "schema.json"
+REAL_SCHEMA = ROOT / "schemas" / "schema.json"
 REAL_FILTER = ROOT / "scripts" / "filter_schema.py"
 
 def make_executable(path: Path, content: str) -> None:

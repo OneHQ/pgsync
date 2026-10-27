@@ -1411,6 +1411,36 @@ class TestLogicalSlotChanges:
         # Cleanup
         pg_base.drop_replication_slot(slot_name)
 
+    def test_logical_slot_peek_changes_stream_yields_batches(self, connection):
+        """Streaming peek reads the slot in a single pass, yielding lists."""
+        pg_base = Base(connection.engine.url.database)
+        slot_name = "test_slot_stream"
+
+        try:
+            pg_base.drop_replication_slot(slot_name)
+        except Exception:
+            pass
+        pg_base.create_replication_slot(slot_name)
+
+        batches = list(
+            pg_base.logical_slot_peek_changes_stream(
+                slot_name, chunk_size=10
+            )
+        )
+
+        # Every yielded item is a batch (list) of rows; peek is
+        # non-destructive so a second stream sees the same backlog.
+        assert all(isinstance(batch, list) for batch in batches)
+        again = list(
+            pg_base.logical_slot_peek_changes_stream(
+                slot_name, chunk_size=10
+            )
+        )
+        assert sum(len(b) for b in batches) == sum(len(b) for b in again)
+
+        # Cleanup
+        pg_base.drop_replication_slot(slot_name)
+
 
 @pytest.mark.usefixtures("table_creator")
 class TestPayloadExtended:
