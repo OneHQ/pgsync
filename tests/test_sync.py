@@ -1,6 +1,7 @@
 """Sync tests."""
 
 import importlib
+import json
 import os
 import subprocess
 import sys
@@ -28,6 +29,370 @@ from pgsync.sync import settings, Sync
 from .testing_utils import override_env_var
 
 ROW = namedtuple("Row", ["data", "xid"])
+
+
+def make_wal_sync() -> SimpleNamespace:
+    """Build a database-free stand-in for logical_slot_changes tests."""
+    wal_sync = SimpleNamespace(
+        count={"xlog": 0},
+        database="testdb",
+        index="phone_index_production_20261026192750977",
+        tree=SimpleNamespace(schemas={"public"}),
+        txid_current=99,
+    )
+    wal_sync._Sync__name = "testdb_phone_index"
+    wal_sync.logical_slot_count_changes = Mock(return_value=4)
+    wal_sync.logical_slot_peek_changes_stream = Mock()
+    wal_sync.logical_slot_get_changes = Mock()
+    wal_sync.log_xlog_progress = Mock()
+    wal_sync.parse_logical_slot = Mock()
+    wal_sync._payloads = Mock(
+        side_effect=lambda batch: iter(
+            {"_id": str(index), "_source": {}} for index, _ in enumerate(batch)
+        )
+    )
+    wal_sync.search_client = SimpleNamespace(
+        bulk=Mock(side_effect=lambda index, actions: list(actions))
+    )
+    return wal_sync
+
+
+def wal_performance_records(mock_logger: Mock) -> t.List[dict]:
+    """Decode structured WAL performance records emitted through logging."""
+    return [
+        json.loads(log_call.args[1])
+        for log_call in mock_logger.info.call_args_list
+        if log_call.args and log_call.args[0] == "wal_performance %s"
+    ]
+
+
+def wal_stream(*batches):
+    """Yield canned batches like logical_slot_peek_changes_stream does.
+
+    A real generator (not a list_iterator) so the code under test can call
+    ``.close()`` on it, matching the single-pass streaming contract.
+    """
+
+    def _stream():
+        for batch in batches:
+            yield batch
+
+    return _stream()
+
+
+def test_wal_performance_logging_is_opt_in(monkeypatch):
+    wal_sync = make_wal_sync()
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream()
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", False)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    mock_logger.info.assert_not_called()
+    wal_sync.logical_slot_get_changes.assert_called_once_with(
+        slot_name="testdb_phone_index",
+        txmin=10,
+        txmax=20,
+        upto_lsn=None,
+    )
+    assert wal_sync.checkpoint == 20
+
+
+def test_wal_performance_logging_reports_stages_and_counts(monkeypatch):
+    wal_sync = make_wal_sync()
+    rows = [
+        ROW("BEGIN 11", 11),
+        ROW("message: transactional: 1 prefix: cdc, content: heartbeat", 11),
+        ROW("accepted row", 11),
+        ROW("other schema row", 11),
+    ]
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream(rows)
+    wal_sync.parse_logical_slot.side_effect = [
+        Payload(tg_op="INSERT", table="book", schema="public", new={}),
+        Payload(tg_op="INSERT", table="book", schema="private", new={}),
+    ]
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        Sync.logical_slot_changes(
+            wal_sync, txmin=10, txmax=20, upto_lsn="0/ABC"
+        )
+
+    records = wal_performance_records(mock_logger)
+    stages = [record["stage"] for record in records]
+    assert stages == [
+        "wal_count",
+        "wal_peek",
+        "wal_parse",
+        "wal_payload_build",
+        "es_bulk",
+        "wal_peek",
+        "wal_get",
+        "wal_total",
+    ]
+    count_record = records[0]
+    assert count_record["wal_count_rows"] == 4
+    assert count_record["upto_lsn"] == "0/ABC"
+    parse_record = records[2]
+    assert parse_record["accepted"] == 1
+    assert parse_record["errors"] == 0
+    assert parse_record["skipped_message"] == 1
+    assert parse_record["skipped_schema"] == 1
+    assert parse_record["skipped_transaction_boundary"] == 1
+    payload_record = records[3]
+    assert payload_record["attempted_items"] == 1
+    assert payload_record["exhausted"] is True
+    bulk_record = records[4]
+    assert bulk_record["attempted_items"] == 1
+    assert bulk_record["status"] == "returned"
+    assert bulk_record["succeeded_items"] is None
+    assert bulk_record["failed_items"] is None
+    assert bulk_record["item_results_available"] is False
+    assert records[1]["raw_rows"] == 4
+    assert records[1]["wal_rows_seen"] == 0
+    assert records[5]["raw_rows"] == 0
+    assert records[5]["wal_rows_seen"] == 4
+    assert records[6]["consumption_verified"] is False
+    assert records[-1]["index"] == "phone_index_production"
+    assert records[-1]["checkpoint_value"] == 20
+    assert records[-1]["status"] == "returned"
+    wal_sync.logical_slot_count_changes.assert_called_once_with(
+        "testdb_phone_index",
+        txmin=10,
+        txmax=20,
+        upto_lsn="0/ABC",
+    )
+    wal_sync.logical_slot_peek_changes_stream.assert_called_once_with(
+        slot_name="testdb_phone_index",
+        txmin=10,
+        txmax=20,
+        upto_lsn="0/ABC",
+        chunk_size=5000,
+    )
+    wal_sync.logical_slot_get_changes.assert_called_once_with(
+        slot_name="testdb_phone_index",
+        txmin=10,
+        txmax=20,
+        upto_lsn="0/ABC",
+    )
+    assert wal_sync.search_client.bulk.call_count == 1
+    assert wal_sync.search_client.bulk.call_args.args[0] == wal_sync.index
+    assert wal_sync.checkpoint == 20
+
+
+def test_wal_single_decode_pass_streams_all_batches(monkeypatch):
+    """Many batches are processed in ONE streaming pass, with no SQL OFFSET.
+
+    This is the regression guard for the quadratic peek+OFFSET pattern:
+    whatever the backlog size, the slot is decoded exactly once.
+    """
+    wal_sync = make_wal_sync()
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream(
+        [ROW("accepted row a", 11)],
+        [ROW("accepted row b", 12)],
+        [ROW("accepted row c", 13)],
+    )
+    wal_sync.parse_logical_slot.side_effect = [
+        Payload(tg_op="INSERT", table="book", schema="public", new={"id": 1}),
+        Payload(tg_op="INSERT", table="book", schema="public", new={"id": 2}),
+        Payload(tg_op="INSERT", table="book", schema="public", new={"id": 3}),
+    ]
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20, upto_lsn="0/9")
+
+    # One streaming call drains the whole backlog; no re-decode per page.
+    wal_sync.logical_slot_peek_changes_stream.assert_called_once_with(
+        slot_name="testdb_phone_index",
+        txmin=10,
+        txmax=20,
+        upto_lsn="0/9",
+        chunk_size=5000,
+    )
+    assert wal_sync.search_client.bulk.call_count == 3
+    wal_sync.logical_slot_get_changes.assert_called_once()
+    assert wal_sync.checkpoint == 20
+
+    records = wal_performance_records(mock_logger)
+    peeks = [record for record in records if record["stage"] == "wal_peek"]
+    # three data batches followed by one end-of-stream marker
+    assert [record["raw_rows"] for record in peeks] == [1, 1, 1, 0]
+    assert [record["wal_rows_seen"] for record in peeks] == [0, 1, 2, 3]
+
+
+def test_wal_performance_logging_reports_parse_error(monkeypatch):
+    wal_sync = make_wal_sync()
+    wal_sync.checkpoint = "unchanged"
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream(
+        [ROW("sensitive row contents", 11)]
+    )
+    wal_sync.parse_logical_slot.side_effect = ValueError("invalid row")
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        with pytest.raises(ValueError, match="invalid row"):
+            Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    records = wal_performance_records(mock_logger)
+    parse_record = next(
+        record for record in records if record["stage"] == "wal_parse"
+    )
+    assert parse_record["errors"] == 1
+    assert parse_record["error_type"] == "ValueError"
+    assert parse_record["status"] == "error"
+    assert records[-1]["stage"] == "wal_total"
+    assert records[-1]["status"] == "error"
+    assert "sensitive row contents" not in " ".join(
+        str(log_call) for log_call in mock_logger.mock_calls
+    )
+    wal_sync.logical_slot_get_changes.assert_not_called()
+    assert wal_sync.checkpoint == "unchanged"
+
+
+def test_wal_performance_logging_reports_bulk_error(monkeypatch):
+    wal_sync = make_wal_sync()
+    wal_sync.checkpoint = "unchanged"
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream(
+        [ROW("accepted row", 11)]
+    )
+    wal_sync.parse_logical_slot.return_value = Payload(
+        tg_op="INSERT", table="book", schema="public", new={}
+    )
+
+    def failing_bulk(index, actions):
+        list(actions)
+        raise RuntimeError("bulk unavailable")
+
+    wal_sync.search_client.bulk.side_effect = failing_bulk
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        with pytest.raises(RuntimeError, match="bulk unavailable"):
+            Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    records = wal_performance_records(mock_logger)
+    payload_record = next(
+        record for record in records if record["stage"] == "wal_payload_build"
+    )
+    bulk_record = next(
+        record for record in records if record["stage"] == "es_bulk"
+    )
+    assert payload_record["attempted_items"] == 1
+    assert payload_record["exhausted"] is True
+    assert bulk_record["attempted_items"] == 1
+    assert bulk_record["error_type"] == "RuntimeError"
+    assert bulk_record["status"] == "error"
+    wal_sync.logical_slot_get_changes.assert_not_called()
+    assert wal_sync.checkpoint == "unchanged"
+    assert wal_sync.count["xlog"] == 0
+
+
+def test_wal_performance_logging_reports_get_error(monkeypatch):
+    wal_sync = make_wal_sync()
+    wal_sync.checkpoint = "unchanged"
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream()
+    wal_sync.logical_slot_get_changes.side_effect = RuntimeError(
+        "get unavailable"
+    )
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        with pytest.raises(RuntimeError, match="get unavailable"):
+            Sync.logical_slot_changes(
+                wal_sync, txmin=10, txmax=20, upto_lsn="0/ABC"
+            )
+
+    records = wal_performance_records(mock_logger)
+    get_record = next(
+        record for record in records if record["stage"] == "wal_get"
+    )
+    assert get_record["call_succeeded"] is False
+    assert get_record["checkpoint_lsn"] == "0/ABC"
+    assert get_record["consumption_verified"] is False
+    assert get_record["error_type"] == "RuntimeError"
+    assert get_record["status"] == "error"
+    assert records[-1]["stage"] == "wal_total"
+    assert records[-1]["status"] == "error"
+    assert wal_sync.checkpoint == "unchanged"
+
+
+def test_wal_get_precedes_checkpoint_persistence_failure(monkeypatch):
+    """Characterize the consume-before-local-checkpoint crash window."""
+
+    class FailingCheckpointSync(SimpleNamespace):
+        @property
+        def checkpoint(self):
+            return self._checkpoint
+
+        @checkpoint.setter
+        def checkpoint(self, value):
+            self.checkpoint_attempts.append(value)
+            raise RuntimeError("checkpoint unavailable")
+
+    original = make_wal_sync()
+    wal_sync = FailingCheckpointSync(**vars(original))
+    wal_sync._checkpoint = "unchanged"
+    wal_sync.checkpoint_attempts = []
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream()
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", True)
+
+    with patch("pgsync.sync.logger") as mock_logger:
+        with pytest.raises(RuntimeError, match="checkpoint unavailable"):
+            Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    records = wal_performance_records(mock_logger)
+    assert wal_sync.logical_slot_get_changes.call_count == 1
+    assert wal_sync.checkpoint_attempts == [20]
+    assert wal_sync.checkpoint == "unchanged"
+    assert (
+        next(record for record in records if record["stage"] == "wal_get")[
+            "status"
+        ]
+        == "returned"
+    )
+    assert records[-1]["stage"] == "wal_total"
+    assert records[-1]["status"] == "error"
+
+
+def test_wal_replays_same_document_id_after_get_failure(monkeypatch):
+    """A crash after bulk but before consumption causes at-least-once replay."""
+    wal_sync = make_wal_sync()
+    row = ROW("accepted row", 11)
+    payload = Payload(
+        tg_op="INSERT",
+        table="book",
+        schema="public",
+        new={"id": 7},
+    )
+    bulk_attempts = []
+
+    def payloads(batch):
+        assert [item.new["id"] for item in batch] == [7]
+        yield {"_id": "book:7", "_source": {"id": 7}}
+
+    def bulk(index, actions):
+        bulk_attempts.append(list(actions))
+
+    wal_sync._payloads.side_effect = payloads
+    wal_sync.search_client.bulk.side_effect = bulk
+    wal_sync.parse_logical_slot.return_value = payload
+    monkeypatch.setattr(settings, "WAL_PERFORMANCE_LOGGING", False)
+
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream([row])
+    wal_sync.logical_slot_get_changes.side_effect = RuntimeError("get failed")
+    with pytest.raises(RuntimeError, match="get failed"):
+        Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    wal_sync.logical_slot_peek_changes_stream.return_value = wal_stream([row])
+    wal_sync.logical_slot_get_changes.side_effect = None
+    Sync.logical_slot_changes(wal_sync, txmin=10, txmax=20)
+
+    assert bulk_attempts == [
+        [{"_id": "book:7", "_source": {"id": 7}}],
+        [{"_id": "book:7", "_source": {"id": 7}}],
+    ]
+    assert wal_sync.checkpoint == 20
 
 
 def make_root_sync(routing: str):

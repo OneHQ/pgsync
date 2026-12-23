@@ -75,6 +75,8 @@ FORMAT_WITH_COMMAS = env.bool("FORMAT_WITH_COMMAS", default=True)
 POLLING = env.bool("POLLING", default=False)
 # Use WAL streaming mode
 WAL = env.bool("WAL", default=False)
+# Emit structured timing logs for the reindex WAL catch-up path
+WAL_PERFORMANCE_LOGGING = env.bool("WAL_PERFORMANCE_LOGGING", default=False)
 
 # =============================================================================
 # SQLAlchemy

@@ -92,6 +92,121 @@ LOGICAL_MSG_RE = re.compile(
 logger = logging.getLogger(__name__)
 
 
+class _WALPerformanceMetrics:
+    """Low-overhead structured timings for the WAL catch-up path."""
+
+    def __init__(self, database: str, index: str) -> None:
+        self.enabled: bool = settings.WAL_PERFORMANCE_LOGGING
+        self.database: str = database
+        self.index: str = re.sub(r"_\d{17}$", "", index)
+        self.totals: t.Dict[str, float] = defaultdict(float)
+        self.started_at: t.Optional[float] = (
+            time.perf_counter() if self.enabled else None
+        )
+
+    def start(self) -> t.Optional[float]:
+        """Return a monotonic start time only when metrics are enabled."""
+        return time.perf_counter() if self.enabled else None
+
+    def emit(
+        self,
+        stage: str,
+        started_at: t.Optional[float],
+        *,
+        status: str,
+        **fields: t.Any,
+    ) -> None:
+        """Log one JSON record without event payloads or exception messages."""
+        if not self.enabled or started_at is None:
+            return
+        elapsed_ms: float = (time.perf_counter() - started_at) * 1000
+        self.totals[stage] += elapsed_ms
+        record: dict = {
+            "database": self.database,
+            "event": "pgsync_wal_performance",
+            "index": self.index,
+            "stage": stage,
+            "status": status,
+            f"{stage}_ms": round(elapsed_ms, 3),
+            f"{stage}_total_ms": round(self.totals[stage], 3),
+            "wal_wall_ms": round(
+                (time.perf_counter() - self.started_at) * 1000, 3
+            ),
+        }
+        record.update(fields)
+        logger.info("wal_performance %s", json.dumps(record, sort_keys=True))
+
+    def timed_items(self, items: t.Iterable, stats: dict) -> t.Generator:
+        """Measure active generator work without changing lazy consumption."""
+        iterator: t.Iterator = iter(items)
+        while True:
+            started_at: float = time.perf_counter()
+            try:
+                item: t.Any = next(iterator)
+            except StopIteration:
+                stats["duration_ms"] += (
+                    time.perf_counter() - started_at
+                ) * 1000
+                stats["exhausted"] = True
+                return
+            except Exception as exc:
+                stats["duration_ms"] += (
+                    time.perf_counter() - started_at
+                ) * 1000
+                stats["error_type"] = type(exc).__name__
+                raise
+            stats["duration_ms"] += (time.perf_counter() - started_at) * 1000
+            stats["items"] += 1
+            yield item
+
+    def emit_payload_build(self, stats: dict) -> None:
+        """Log active payload generator time collected during bulk."""
+        if not self.enabled:
+            return
+        duration_ms: float = stats["duration_ms"]
+        self.totals["wal_payload_build"] += duration_ms
+        record: dict = {
+            "attempted_items": stats["items"],
+            "database": self.database,
+            "event": "pgsync_wal_performance",
+            "exhausted": stats["exhausted"],
+            "index": self.index,
+            "stage": "wal_payload_build",
+            "status": "error" if stats.get("error_type") else "returned",
+            "wal_payload_build_ms": round(duration_ms, 3),
+            "wal_payload_build_total_ms": round(
+                self.totals["wal_payload_build"], 3
+            ),
+            "wal_wall_ms": round(
+                (time.perf_counter() - self.started_at) * 1000, 3
+            ),
+        }
+        if stats.get("error_type"):
+            record["error_type"] = stats["error_type"]
+        logger.info("wal_performance %s", json.dumps(record, sort_keys=True))
+
+    def finish(self, *, status: str, **fields: t.Any) -> None:
+        """Log one terminal record with monotonic stage totals."""
+        if not self.enabled:
+            return
+        record: dict = {
+            "database": self.database,
+            "event": "pgsync_wal_performance",
+            "index": self.index,
+            "stage": "wal_total",
+            "status": status,
+            "stage_totals_ms": {
+                key: round(value, 3)
+                for key, value in sorted(self.totals.items())
+            },
+            "wal_total_ms": round(
+                (time.perf_counter() - self.started_at) * 1000, 3
+            ),
+        }
+        record.update(fields)
+        logger.info("wal_performance %s", json.dumps(record, sort_keys=True))
+
+
 class Sync(Base, metaclass=Singleton):
     """Main application class for Sync."""
 
@@ -599,67 +714,250 @@ class Sync(Base, metaclass=Singleton):
         TODO: We can also process all INSERTS together and rearrange
         them as done below
         """
-        offset: int = 0
-        limit: int = (
-            logical_slot_chunk_size or settings.LOGICAL_SLOT_CHUNK_SIZE
-        )
-        current: int = 0
-        total: int = self.logical_slot_count_changes(
-            self.__name,
-            txmin=txmin,
-            txmax=txmax,
-            upto_lsn=upto_lsn,
-        )
-        while True:
-            # peek one page of up to limit rows
-            raw: t.List[sa.engine.row.Row] = self.logical_slot_peek_changes(
+        metrics = _WALPerformanceMetrics(self.database, self.index)
+        stream: t.Optional[t.Generator] = None
+        try:
+            limit: int = (
+                logical_slot_chunk_size or settings.LOGICAL_SLOT_CHUNK_SIZE
+            )
+            current: int = 0
+            rows_seen: int = 0
+
+            count_started_at = metrics.start()
+            try:
+                total: int = self.logical_slot_count_changes(
+                    self.__name,
+                    txmin=txmin,
+                    txmax=txmax,
+                    upto_lsn=upto_lsn,
+                )
+            except Exception as exc:
+                metrics.emit(
+                    "wal_count",
+                    count_started_at,
+                    status="error",
+                    error_type=type(exc).__name__,
+                    upto_lsn=upto_lsn,
+                    upto_nchanges=None,
+                )
+                raise
+            metrics.emit(
+                "wal_count",
+                count_started_at,
+                status="returned",
+                upto_lsn=upto_lsn,
+                upto_nchanges=None,
+                wal_count_rows=total,
+            )
+
+            # Single streaming decode pass: pull the slot once through a
+            # server-side cursor instead of paginating with a growing SQL
+            # OFFSET, which re-decoded the whole backlog on every page
+            # (O(N^2 / limit)). PEEK is non-destructive; the slot is
+            # consumed once below with get_changes, bounded by upto_lsn.
+            stream = self.logical_slot_peek_changes_stream(
                 slot_name=self.__name,
                 txmin=txmin,
                 txmax=txmax,
                 upto_lsn=upto_lsn,
-                limit=limit,
-                offset=offset,
+                chunk_size=limit,
             )
-            if not raw:
-                break
-            offset += limit
-
-            # parse and filter out BEGIN/COMMIT and unwanted schemas
-            payloads: t.List[Payload] = []
-            for row in raw:
-                if TX_BOUNDARY_RE.match(row.data) or LOGICAL_MSG_RE.match(
-                    row.data
-                ):
-                    continue
+            while True:
+                # pull one batch of up to limit rows from the stream
+                peek_started_at = metrics.start()
                 try:
-                    payload: Payload = self.parse_logical_slot(row.data)
-                except Exception:
-                    logger.exception(f"Error parsing row: {row.data}")
+                    raw: t.List[sa.engine.row.Row] = next(stream)
+                except StopIteration:
+                    metrics.emit(
+                        "wal_peek",
+                        peek_started_at,
+                        status="returned",
+                        raw_rows=0,
+                        upto_lsn=upto_lsn,
+                        upto_nchanges=None,
+                        wal_peek_limit=limit,
+                        wal_rows_seen=rows_seen,
+                    )
+                    break
+                except Exception as exc:
+                    metrics.emit(
+                        "wal_peek",
+                        peek_started_at,
+                        status="error",
+                        error_type=type(exc).__name__,
+                        raw_rows=None,
+                        upto_lsn=upto_lsn,
+                        upto_nchanges=None,
+                        wal_peek_limit=limit,
+                        wal_rows_seen=rows_seen,
+                    )
                     raise
-                if payload.schema in self.tree.schemas:
-                    payloads.append(payload)
+                metrics.emit(
+                    "wal_peek",
+                    peek_started_at,
+                    status="returned",
+                    raw_rows=len(raw),
+                    upto_lsn=upto_lsn,
+                    upto_nchanges=None,
+                    wal_peek_limit=limit,
+                    wal_rows_seen=rows_seen,
+                )
+                rows_seen += len(raw)
 
-            if payloads:
-                # bulk-index each consecutive run of (tg_op, table)
-                for (op, tbl), run in groupby(
-                    payloads,
-                    key=lambda payload: (payload.tg_op, payload.table),
-                ):
-                    batch: list = list(run)
-                    logger.debug(f"op: {op} tbl {tbl} - {len(batch)}")
-                    current += len(batch)
-                    self.log_xlog_progress(current, total, bar_length=30)
-                    self.search_client.bulk(self.index, self._payloads(batch))
-                    self.count["xlog"] += len(batch)
+                # parse and filter out BEGIN/COMMIT and unwanted schemas
+                payloads: t.List[Payload] = []
+                parse_counts: t.Dict[str, int] = {
+                    "accepted": 0,
+                    "errors": 0,
+                    "skipped_message": 0,
+                    "skipped_schema": 0,
+                    "skipped_transaction_boundary": 0,
+                }
+                parse_started_at = metrics.start()
+                try:
+                    for row in raw:
+                        if TX_BOUNDARY_RE.match(row.data):
+                            parse_counts["skipped_transaction_boundary"] += 1
+                            continue
+                        if LOGICAL_MSG_RE.match(row.data):
+                            parse_counts["skipped_message"] += 1
+                            continue
+                        try:
+                            payload: Payload = self.parse_logical_slot(
+                                row.data
+                            )
+                        except Exception:
+                            parse_counts["errors"] += 1
+                            logger.exception("Error parsing logical slot row")
+                            raise
+                        if payload.schema in self.tree.schemas:
+                            payloads.append(payload)
+                            parse_counts["accepted"] += 1
+                        else:
+                            parse_counts["skipped_schema"] += 1
+                except Exception as exc:
+                    metrics.emit(
+                        "wal_parse",
+                        parse_started_at,
+                        status="error",
+                        error_type=type(exc).__name__,
+                        raw_rows=len(raw),
+                        **parse_counts,
+                    )
+                    raise
+                metrics.emit(
+                    "wal_parse",
+                    parse_started_at,
+                    status="returned",
+                    raw_rows=len(raw),
+                    **parse_counts,
+                )
 
-        # mark those rows consumed
-        self.logical_slot_get_changes(
-            slot_name=self.__name,
-            txmin=txmin,
-            txmax=txmax,
-            upto_lsn=upto_lsn,
+                if payloads:
+                    # bulk-index each consecutive run of (tg_op, table)
+                    for (op, tbl), run in groupby(
+                        payloads,
+                        key=lambda payload: (payload.tg_op, payload.table),
+                    ):
+                        batch: list = list(run)
+                        logger.debug(f"op: {op} tbl {tbl} - {len(batch)}")
+                        current += len(batch)
+                        self.log_xlog_progress(current, total, bar_length=30)
+
+                        actions: t.Iterable = self._payloads(batch)
+                        payload_stats: dict = {
+                            "duration_ms": 0.0,
+                            "exhausted": False,
+                            "items": 0,
+                        }
+                        if metrics.enabled:
+                            actions = metrics.timed_items(
+                                actions, payload_stats
+                            )
+
+                        bulk_started_at = metrics.start()
+                        try:
+                            self.search_client.bulk(self.index, actions)
+                        except Exception as exc:
+                            metrics.emit_payload_build(payload_stats)
+                            metrics.emit(
+                                "es_bulk",
+                                bulk_started_at,
+                                status="error",
+                                attempted_items=payload_stats["items"],
+                                error_type=type(exc).__name__,
+                                failed_items=None,
+                                http_errors=None,
+                                item_results_available=False,
+                                retries=None,
+                                succeeded_items=None,
+                            )
+                            raise
+                        metrics.emit_payload_build(payload_stats)
+                        metrics.emit(
+                            "es_bulk",
+                            bulk_started_at,
+                            status="returned",
+                            attempted_items=payload_stats["items"],
+                            failed_items=None,
+                            http_errors=None,
+                            item_results_available=False,
+                            retries=None,
+                            succeeded_items=None,
+                        )
+                        self.count["xlog"] += len(batch)
+
+            # release the peek cursor and its advisory lock before the slot
+            # is consumed once below
+            stream.close()
+            stream = None
+
+            # mark those rows consumed
+            get_started_at = metrics.start()
+            try:
+                self.logical_slot_get_changes(
+                    slot_name=self.__name,
+                    txmin=txmin,
+                    txmax=txmax,
+                    upto_lsn=upto_lsn,
+                )
+            except Exception as exc:
+                metrics.emit(
+                    "wal_get",
+                    get_started_at,
+                    status="error",
+                    call_succeeded=False,
+                    checkpoint_lsn=upto_lsn,
+                    consumption_verified=False,
+                    error_type=type(exc).__name__,
+                    upto_nchanges=None,
+                )
+                raise
+            metrics.emit(
+                "wal_get",
+                get_started_at,
+                status="returned",
+                call_succeeded=True,
+                checkpoint_lsn=upto_lsn,
+                consumption_verified=False,
+                upto_nchanges=None,
+            )
+            checkpoint_value = txmax or self.txid_current
+            self.checkpoint = checkpoint_value
+        except Exception as exc:
+            if stream is not None:
+                # abort the decode pass: closes the cursor and drops the
+                # advisory lock without consuming the slot, so the run is
+                # safely replayable
+                stream.close()
+            metrics.finish(status="error", error_type=type(exc).__name__)
+            raise
+        metrics.finish(
+            status="returned",
+            checkpoint_lsn=upto_lsn,
+            checkpoint_value=checkpoint_value,
+            processed_payloads=current,
         )
-        self.checkpoint = txmax or self.txid_current
 
     def _xlog_progress(self, current: int, total: t.Optional[int]) -> None:
         try:
@@ -2176,10 +2474,14 @@ class Sync(Base, metaclass=Singleton):
                 self.pull()
 
                 # Only the producer owns replication-slot cleanup.
-                self.tasks.append(event_loop.create_task(self.async_truncate_slots()))
+                self.tasks.append(
+                    event_loop.create_task(self.async_truncate_slots())
+                )
 
             if self.consumer:
-                self.tasks.append(event_loop.create_task(self.async_poll_redis()))
+                self.tasks.append(
+                    event_loop.create_task(self.async_poll_redis())
+                )
 
             self.tasks.append(event_loop.create_task(self.async_status()))
 

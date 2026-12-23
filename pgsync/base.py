@@ -827,6 +827,61 @@ class Base(object):
             )
             return self.fetchall(statement)
 
+    def logical_slot_peek_changes_stream(
+        self,
+        slot_name: str,
+        txmin: t.Optional[int] = None,
+        txmax: t.Optional[int] = None,
+        upto_lsn: t.Optional[str] = None,
+        upto_nchanges: t.Optional[int] = None,
+        chunk_size: t.Optional[int] = None,
+    ) -> t.Generator[t.List[sa.engine.row.Row], None, None]:
+        """Stream a logical replication slot in a single decode pass.
+
+        PG_LOGICAL_SLOT_PEEK_CHANGES decodes the whole backlog (from the
+        slot's restart_lsn up to upto_lsn) on every call, and any SQL
+        LIMIT/OFFSET is applied only *after* the function has produced its
+        rows. Paginating with a growing OFFSET therefore re-decodes the
+        entire backlog on every page - O(N^2 / chunk_size) work plus the
+        temp I/O that materialising the set-returning function repeatedly
+        implies. Reading the slot once through a server-side cursor keeps
+        decoding linear (O(N)) while still bounding client memory to
+        chunk_size rows per batch.
+
+        PEEK never advances the slot, so holding the cursor open - and
+        closing it early on error - leaves the slot unconsumed; the caller
+        consumes it exactly once afterwards with logical_slot_get_changes,
+        bounded by the same upto_lsn, preserving the existing at-least-once
+        CDC contract.
+
+        Yields lists of up to chunk_size rows, preserving WAL order. The
+        advisory lock is held for the whole stream so the slot cannot be
+        consumed concurrently while we page through it.
+        """
+        chunk_size = chunk_size or QUERY_CHUNK_SIZE
+        with self.advisory_lock(
+            slot_name, max_retries=None, retry_interval=0.1
+        ):
+            statement: sa.sql.Select = self._logical_slot_changes(
+                slot_name,
+                sa.func.PG_LOGICAL_SLOT_PEEK_CHANGES,
+                txmin=txmin,
+                txmax=txmax,
+                upto_lsn=upto_lsn,
+                upto_nchanges=upto_nchanges,
+                limit=None,
+                offset=None,
+            )
+            with self.engine.connect() as conn:
+                result = conn.execution_options(
+                    stream_results=True
+                ).execute(statement)
+                try:
+                    for partition in result.partitions(chunk_size):
+                        yield list(partition)
+                finally:
+                    result.close()
+
     def logical_slot_count_changes(
         self,
         slot_name: str,

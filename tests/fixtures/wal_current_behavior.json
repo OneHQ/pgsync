@@ -1,0 +1,18 @@
+{
+  "current": {
+    "peek_advances_confirmed_flush_lsn": false,
+    "outer_xid_filter_limits_returned_rows": true,
+    "outer_xid_filter_limits_slot_consumption": false,
+    "streamed_get_advances_after_no_fetch": true,
+    "streamed_get_advances_after_one_fetch": true,
+    "streamed_get_advances_after_full_fetch": true,
+    "bulk_partial_item_failure_visible_to_sync": false,
+    "replay_after_bulk_before_get_is_at_least_once": true
+  },
+  "phase3_target": {
+    "outer_xid_filter_used_as_consumption_boundary": false,
+    "acknowledge_partial_transaction": false,
+    "advance_slot_before_confirmed_bulk_items": false,
+    "replay_uses_stable_document_ids": true
+  }
+}
